@@ -20,7 +20,9 @@ export default function App() {
   const [isRetrying, setIsRetrying] = useState(false)
   const [showControls, setShowControls] = useState(false)
   const [isMinimalViewActive, setIsMinimalViewActive] = useState(false)
+  const [isWindowVisible, setIsWindowVisible] = useState(() => !document.hidden)
   const prevBlobUrlRef = useRef(null)
+  const lastEtagRef = useRef(null)
   const [blinkStatus, setBlinkStatus] = useState({
     blink_count: 0,
     interval_blink_count: 0,
@@ -31,8 +33,24 @@ export default function App() {
     face_detected: false,
   })
 
-  // Poll blink counter status every second
+  // Track window visibility from both browser visibility API and PyWebView hide/show hooks
   useEffect(() => {
+    const onVisibilityChange = () => {
+      setIsWindowVisible(!document.hidden)
+    }
+    window.__eyedocSetVisible = (visible) => {
+      setIsWindowVisible(Boolean(visible))
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      delete window.__eyedocSetVisible
+    }
+  }, [])
+
+  // Poll blink counter status every second (only while window is visible)
+  useEffect(() => {
+    if (!isWindowVisible) return undefined
     let active = true
 
     const checkBlinkStatus = async () => {
@@ -62,7 +80,7 @@ export default function App() {
       active = false
       clearInterval(intervalId)
     }
-  }, [])
+  }, [isWindowVisible])
 
   // Initialize port from pywebview API if available
   useEffect(() => {
@@ -84,8 +102,22 @@ export default function App() {
     initConfig()
   }, [])
 
-  // Poll camera status periodically
+  // Poll camera status periodically (only while window is visible)
   useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        handleHide()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isWindowVisible) return undefined
+
     const checkStatus = async () => {
       if (window.pywebview?.api?.get_camera_status) {
         try {
@@ -98,33 +130,41 @@ export default function App() {
     }
 
     checkStatus()
-    const intervalId = setInterval(checkStatus, 1500)
-
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        handleHide()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
+    const intervalId = setInterval(checkStatus, 3000)
 
     return () => {
       clearInterval(intervalId)
-      window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [])
+  }, [isWindowVisible])
 
-  // Active Frame Fetcher: Guarantees 100% rendering in WKWebView (Safari/macOS) & WebView2 (Windows)
+  // Active Frame Fetcher: Pauses completely when hidden & uses ETag/304 to skip unchanged frames
   useEffect(() => {
+    if (!isWindowVisible) return undefined
+
     let active = true
     let inFlight = false
+    let timerId = null
 
     const fetchNextFrame = async () => {
       if (!active || inFlight) return
       inFlight = true
 
       try {
-        const res = await fetch(`http://127.0.0.1:${streamPort}/snapshot.jpg?t=${Date.now()}`)
+        const headers = {}
+        if (lastEtagRef.current) {
+          headers['If-None-Match'] = lastEtagRef.current
+        }
+        const res = await fetch(`http://127.0.0.1:${streamPort}/snapshot.jpg`, {
+          cache: 'no-cache',
+          headers,
+        })
+        if (res.status === 304) {
+          return
+        }
         if (res.ok) {
+          const etag = res.headers.get('ETag')
+          if (etag) lastEtagRef.current = etag
+
           const blob = await res.blob()
           if (!active) return
 
@@ -141,7 +181,7 @@ export default function App() {
       } finally {
         inFlight = false
         if (active) {
-          setTimeout(fetchNextFrame, 30) // ~30 FPS
+          timerId = setTimeout(fetchNextFrame, 85) // ~12 FPS preview cap
         }
       }
     }
@@ -150,12 +190,14 @@ export default function App() {
 
     return () => {
       active = false
+      if (timerId !== null) clearTimeout(timerId)
+      lastEtagRef.current = null
       if (prevBlobUrlRef.current) {
         URL.revokeObjectURL(prevBlobUrlRef.current)
         prevBlobUrlRef.current = null
       }
     }
-  }, [streamPort])
+  }, [streamPort, isWindowVisible])
 
   const handleHide = useCallback(async () => {
     if (window.pywebview?.api?.hide_window) {
@@ -266,7 +308,7 @@ export default function App() {
       {/* Outer rounded container with glowing glassmorphic background */}
       <div className="w-full h-full flex flex-col bg-slate-950 overflow-hidden">
         {/* Header bar (Drag Region) */}
-        <header className="drag-region pywebview-drag-region h-9 min-h-[36px] px-3 flex items-center justify-between bg-slate-900cursor-grab active:cursor-grabbing">
+        <header className="drag-region pywebview-drag-region h-9 min-h-[36px] px-3 flex items-center justify-between bg-slate-900 cursor-grab active:cursor-grabbing">
           {/* Left: Branding & Status Dot */}
           <div className="flex items-center gap-2 pointer-events-none">
             {/* <div className="relative flex items-center justify-center">
@@ -453,14 +495,14 @@ export default function App() {
           >
             {/* Live Indicator Badge */}
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wider backdrop-blur-md ${status.connected && status.streaming
-                ? 'bg-emerald-950/80 text-emerald-300'
-                : 'bg-amber-950/80 text-amber-300'
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wider ${status.connected && status.streaming
+                ? 'bg-emerald-950/90 text-emerald-300'
+                : 'bg-amber-950/90 text-amber-300'
                 }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${status.connected && status.streaming
-                  ? 'bg-emerald-400 animate-ping'
+                  ? 'bg-emerald-400'
                   : 'bg-amber-400'
                   }`}
               />
@@ -469,15 +511,15 @@ export default function App() {
 
             {/* FPS Badge */}
             {status.connected && (
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium text-white/70 bg-black/60 backdrop-blur-md border border-white/10">
-                {status.fps > 0 ? `${status.fps} FPS` : '30 FPS'}
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium text-white/70 bg-black/75 border border-white/10">
+                {status.fps > 0 ? `${status.fps} FPS` : '15 FPS'}
               </span>
             )}
           </div>
 
           {/* Blink Counter Overlay */}
           <div className="absolute left-2 bottom-2 z-10 flex flex-col gap-1 pointer-events-none">
-            <div className="rounded-lg border border-white/15 bg-slate-950/85 backdrop-blur-md px-3 py-2 shadow-lg">
+            <div className="rounded-lg border border-white/15 bg-slate-950/90 px-3 py-2 shadow-lg">
               <div className="text-[9px] uppercase tracking-wider text-white/50 flex items-center justify-between gap-2">
                 <span>This minute</span>
                 {!blinkStatus.face_detected && (
@@ -505,7 +547,7 @@ export default function App() {
 
           {/* Fallback Action Overlay if camera not connected */}
           {!status.connected && (
-            <div className="absolute inset-x-3 bottom-3 flex items-center justify-between p-2 rounded-lg bg-slate-900/85 backdrop-blur-md border border-white/15 text-xs text-white/80 no-drag">
+            <div className="absolute inset-x-3 bottom-3 flex items-center justify-between p-2 rounded-lg bg-slate-900/95 border border-white/15 text-xs text-white/80 no-drag">
               <span className="text-[11px] text-white/70 truncate mr-2">
                 {status.error || 'Waiting for camera access...'}
               </span>

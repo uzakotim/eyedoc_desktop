@@ -187,6 +187,10 @@ class _WinMinimalOverlay:
             except Exception:
                 pass
 
+    def on_status_change(self, status: Optional[dict[str, Any]] = None) -> None:
+        # Windows overlay already polls via tkinter root.after
+        pass
+
     def close(self) -> None:
         self._stop_event.set()
         with self._lock:
@@ -496,7 +500,6 @@ class _MacMinimalOverlay:
             self._visible = True
         if AppHelper is not None:
             AppHelper.callAfter(self._show_on_main_thread)
-        self._start_polling()
         return True
 
     def hide(self) -> bool:
@@ -504,7 +507,6 @@ class _MacMinimalOverlay:
             self._visible = False
         if AppHelper is not None:
             AppHelper.callAfter(self._hide_on_main_thread)
-        self._stop_polling()
         return True
 
     def remember_position(self, x: float, y: float) -> None:
@@ -515,6 +517,11 @@ class _MacMinimalOverlay:
         if not self._visible or AppHelper is None:
             return
         AppHelper.callAfter(self._on_blink_main_thread)
+
+    def on_status_change(self, status: Optional[dict[str, Any]] = None) -> None:
+        if not self._visible or AppHelper is None:
+            return
+        AppHelper.callAfter(self._update_display)
 
     def close(self) -> None:
         self.hide()
@@ -593,12 +600,11 @@ class _MacMinimalOverlay:
         content.setWantsLayer_(True)
         content.setToolTip_("EyeDoc — Blinks this minute (drag to move, right-click to close)")
 
-        effect_view = AppKit.NSVisualEffectView.alloc().initWithFrame_(
+        # Plain layer-backed view avoids continuous WindowServer behind-window blur
+        # GPU work for a 94%-opaque 62x62 circle overlay.
+        effect_view = AppKit.NSView.alloc().initWithFrame_(
             AppKit.NSMakeRect(0, 0, size, size)
         )
-        effect_view.setMaterial_(AppKit.NSVisualEffectMaterialHUDWindow)
-        effect_view.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
-        effect_view.setState_(AppKit.NSVisualEffectStateActive)
         effect_view.setWantsLayer_(True)
 
         layer = effect_view.layer()
@@ -716,7 +722,10 @@ class _MacMinimalOverlay:
                     if self._effect_view and self._effect_view.layer() and not self._last_warning:
                         self._effect_view.layer().setBorderColor_(normal_border)
 
-                threading.Timer(0.18, lambda: AppHelper.callAfter(_revert)).start()
+                if AppHelper is not None and hasattr(AppHelper, "callLater"):
+                    AppHelper.callLater(0.18, _revert)
+                else:
+                    threading.Timer(0.18, lambda: AppHelper.callAfter(_revert)).start()
         except Exception as exc:
             print(f"[MinimalOverlay] Error during blink pulse: {exc}")
 
@@ -764,6 +773,9 @@ class _NullMinimalOverlay:
     def on_blink(self, count: Optional[int] = None) -> None:
         pass
 
+    def on_status_change(self, status: Optional[dict[str, Any]] = None) -> None:
+        pass
+
     def close(self) -> None:
         pass
 
@@ -809,6 +821,9 @@ class MinimalCircleOverlay:
 
     def on_blink(self, count: Optional[int] = None) -> None:
         self._impl.on_blink(count)
+
+    def on_status_change(self, status: Optional[dict[str, Any]] = None) -> None:
+        self._impl.on_status_change(status)
 
     def close(self) -> None:
         self._impl.close()

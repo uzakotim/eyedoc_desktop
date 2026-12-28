@@ -21,7 +21,7 @@ from typing import Any, Optional
 import cv2
 import mediapipe as mp
 import numpy as np
-from bottle import Bottle, HTTPResponse, response
+from bottle import Bottle, HTTPResponse, request as bottle_request, response
 from cheroot.wsgi import Server as WSGIServer
 import socket
 
@@ -86,6 +86,7 @@ class BlinkCounterServer:
         self.notify_on_warning = bool(notify_on_warning)
         self.on_warning = on_warning
         self.on_blink: Optional[Any] = None
+        self.on_status_change: Optional[Any] = None
         self.face_disappearance_timeout = float(face_disappearance_timeout)
 
         self.model_path = Path(model_path) if model_path else (
@@ -115,8 +116,12 @@ class BlinkCounterServer:
         self._last_ear: Optional[float] = None
         self._last_frame_jpeg: Optional[bytes] = None
         self._last_frame_time = 0.0
+        self._last_annotated_request_time = 0.0
+        self._latest_render_state: Optional[tuple] = None
         self._last_error: Optional[str] = None
         self._face_detected = False
+        self._no_face_interval = 0.5  # 2 FPS when waiting for a face
+        self._last_emitted_status: Optional[tuple] = None
 
         # Distance estimation state (depth to eyes)
         self._last_distance: Optional[float] = None
@@ -148,7 +153,7 @@ class BlinkCounterServer:
         self._http_server = WSGIServer(
             (self.host, self.port),
             self.app,
-            numthreads=8,
+            numthreads=2,
         )
 
         # Bind now so an ephemeral port (port=0) is resolved before returning.
@@ -197,6 +202,32 @@ class BlinkCounterServer:
     def set_blink_callback(self, callback: Optional[Any]) -> None:
         """Register a callback invoked immediately when a blink occurs."""
         self.on_blink = callback
+
+    def set_status_callback(self, callback: Optional[Any]) -> None:
+        """Register a callback invoked when count, face_detected, or warning changes."""
+        self.on_status_change = callback
+
+    def _emit_status_if_changed(self) -> None:
+        cb = self.on_status_change
+        if cb is None:
+            return
+        with self._lock:
+            state = (
+                self.interval_blink_count,
+                self._face_detected,
+                self.last_interval_warning if self._face_detected else False,
+            )
+            if state == self._last_emitted_status:
+                return
+            self._last_emitted_status = state
+        try:
+            cb({
+                "interval_blink_count": state[0],
+                "face_detected": state[1],
+                "last_interval_warning": state[2],
+            })
+        except Exception:
+            pass
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -247,6 +278,7 @@ class BlinkCounterServer:
             self._last_distance = None
             self._too_close_frames = 0
             self._distance_warning_active = False
+        self._emit_status_if_changed()
         return {
             "reset": True,
             "blink_count": 0,
@@ -282,8 +314,23 @@ class BlinkCounterServer:
             pass
 
     def get_latest_jpeg(self) -> Optional[bytes]:
+        self._last_annotated_request_time = time.monotonic()
         with self._lock:
-            return self._last_frame_jpeg
+            if self._last_frame_jpeg is not None:
+                return self._last_frame_jpeg
+            state = self._latest_render_state
+        if state is None:
+            return None
+        gray, landmarks, ear, distance, is_too_close = state
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR) if gray.ndim == 2 else gray.copy()
+        self._annotate_frame(frame, landmarks, ear, distance, is_too_close)
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if ok:
+            jpeg_bytes = encoded.tobytes()
+            with self._lock:
+                self._last_frame_jpeg = jpeg_bytes
+            return jpeg_bytes
+        return None
 
     # ------------------------------------------------------------------
     # HTTP routes
@@ -375,7 +422,7 @@ class BlinkCounterServer:
                             b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
                             + frame + b"\r\n"
                         )
-                    if self._stop_event.wait(0.03):
+                    if self._stop_event.wait(0.066):
                         break
 
             return HTTPResponse(
@@ -390,7 +437,7 @@ class BlinkCounterServer:
 
     @staticmethod
     def _is_options() -> bool:
-        if getattr(__import__("bottle"), "request").method == "OPTIONS":
+        if bottle_request.method == "OPTIONS":
             response.status = 204
             return True
         return False
@@ -424,48 +471,110 @@ class BlinkCounterServer:
             )
             landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
+            has_direct_frames = hasattr(self.camera_service, "get_latest_frame")
+            last_seq = None
+            last_source_jpeg = None
+            last_process_time = 0.0
+
             while not self._stop_event.is_set():
                 try:
-                    source_jpeg = self.camera_service.get_jpeg()
-                    if not source_jpeg:
-                        self._set_error("Camera has not supplied a frame yet")
-                        with self._lock:
-                            if self._face_detected and self._last_face_seen_time is not None:
-                                if (time.monotonic() - self._last_face_seen_time) >= self.face_disappearance_timeout:
-                                    self._handle_face_disappeared()
-                        self._stop_event.wait(0.05)
-                        continue
+                    now = time.monotonic()
+                    with self._lock:
+                        face_active = self._face_detected
 
-                    # Some camera services may return a tuple; expect JPEG bytes
-                    # in the first item if so.
-                    if isinstance(source_jpeg, tuple):
-                        source_jpeg = source_jpeg[0]
+                    # Adaptive rate: full camera FPS when tracking a face, 2 FPS when idle
+                    if not face_active:
+                        since_last = now - last_process_time
+                        if last_process_time > 0.0 and since_last < self._no_face_interval:
+                            remaining = self._no_face_interval - since_last
+                            if self._stop_event.wait(remaining):
+                                break
+                            continue
 
-                    if not isinstance(source_jpeg, (bytes, bytearray, memoryview)):
-                        self._set_error(
-                            f"CameraService.get_jpeg() returned {type(source_jpeg).__name__}, expected JPEG bytes"
+                    gray_frame = None
+                    if has_direct_frames:
+                        seq, gray_frame, is_live = self.camera_service.get_latest_frame(
+                            last_seq=last_seq,
+                            timeout=0.5,
                         )
-                        self._stop_event.wait(0.1)
-                        continue
+                        if self._stop_event.is_set():
+                            break
+                        if not is_live or gray_frame is None:
+                            self._set_error("Camera has not supplied a frame yet")
+                            self._check_face_timeout()
+                            self._stop_event.wait(0.25)
+                            continue
+                        if last_seq is not None and seq == last_seq:
+                            self._check_face_timeout()
+                            self._check_interval()
+                            continue
+                        last_seq = seq
+                        rgb = (
+                            cv2.cvtColor(gray_frame, cv2.COLOR_GRAY2RGB)
+                            if gray_frame.ndim == 2
+                            else cv2.cvtColor(gray_frame, cv2.COLOR_BGR2RGB)
+                        )
+                    else:
+                        # Fallback path for custom camera services without get_latest_frame()
+                        source_jpeg = self.camera_service.get_jpeg()
+                        if not source_jpeg:
+                            self._set_error("Camera has not supplied a frame yet")
+                            self._check_face_timeout()
+                            self._stop_event.wait(0.1)
+                            continue
+                        if isinstance(source_jpeg, tuple):
+                            source_jpeg = source_jpeg[0]
+                        if not isinstance(source_jpeg, (bytes, bytearray, memoryview)):
+                            self._set_error(
+                                f"CameraService.get_jpeg() returned {type(source_jpeg).__name__}, expected JPEG bytes"
+                            )
+                            self._stop_event.wait(0.1)
+                            continue
+                        if source_jpeg is last_source_jpeg or source_jpeg == last_source_jpeg:
+                            self._check_face_timeout()
+                            self._check_interval()
+                            self._stop_event.wait(0.066)
+                            continue
+                        last_source_jpeg = source_jpeg
+                        frame_array = np.frombuffer(source_jpeg, dtype=np.uint8)
+                        gray_frame = cv2.imdecode(frame_array, cv2.IMREAD_GRAYSCALE)
+                        if gray_frame is None:
+                            self._set_error("Could not decode camera JPEG")
+                            self._stop_event.wait(0.066)
+                            continue
+                        rgb = cv2.cvtColor(gray_frame, cv2.COLOR_GRAY2RGB)
 
-                    frame_array = np.frombuffer(source_jpeg, dtype=np.uint8)
-                    frame = cv2.imdecode(frame_array, cv2.IMREAD_COLOR)
-                    if frame is None:
-                        self._set_error("Could not decode camera JPEG")
-                        self._stop_event.wait(0.05)
-                        continue
+                    last_process_time = time.monotonic()
+                    need_annotated = (last_process_time - self._last_annotated_request_time) < 2.0
 
-                    annotated = self._process_frame(frame, landmarker)
-                    ok, encoded = cv2.imencode(
-                        ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+                    landmarks, ear, distance, is_too_close = self._process_frame(
+                        rgb, landmarker
                     )
-                    if ok:
+
+                    if need_annotated:
+                        annotated = (
+                            cv2.cvtColor(gray_frame, cv2.COLOR_GRAY2BGR)
+                            if gray_frame.ndim == 2
+                            else gray_frame.copy()
+                        )
+                        self._annotate_frame(annotated, landmarks, ear, distance, is_too_close)
+                        ok, encoded = cv2.imencode(
+                            ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+                        )
+                        if ok:
+                            with self._lock:
+                                self._last_frame_jpeg = encoded.tobytes()
+                                self._last_frame_time = time.monotonic()
+                                self._latest_render_state = (gray_frame, landmarks, ear, distance, is_too_close)
+                                self._last_error = None
+                    else:
                         with self._lock:
-                            self._last_frame_jpeg = encoded.tobytes()
-                            self._last_frame_time = time.monotonic()
+                            self._last_frame_jpeg = None
+                            self._latest_render_state = (gray_frame, landmarks, ear, distance, is_too_close)
                             self._last_error = None
 
                     self._check_interval()
+                    self._emit_status_if_changed()
                 except Exception as exc:
                     self._set_error(f"Frame processing error: {exc}")
                     if self._stop_event.wait(0.1):
@@ -481,8 +590,17 @@ class BlinkCounterServer:
                 except Exception:
                     pass
 
-    def _process_frame(self, frame: np.ndarray, landmarker) -> np.ndarray:
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    def _check_face_timeout(self) -> None:
+        disappeared = False
+        with self._lock:
+            if self._face_detected and self._last_face_seen_time is not None:
+                if (time.monotonic() - self._last_face_seen_time) >= self.face_disappearance_timeout:
+                    self._handle_face_disappeared()
+                    disappeared = True
+        if disappeared:
+            self._emit_status_if_changed()
+
+    def _process_frame(self, rgb: np.ndarray, landmarker):
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
         # VIDEO mode requires strictly increasing millisecond timestamps.
@@ -492,9 +610,13 @@ class BlinkCounterServer:
         self._last_timestamp_ms = timestamp_ms
 
         results = landmarker.detect_for_video(mp_image, timestamp_ms)
-        height, width = frame.shape[:2]
+        height, width = rgb.shape[:2]
         landmarks = results.face_landmarks[0] if results.face_landmarks else None
         now = time.monotonic()
+
+        ear = None
+        distance = None
+        is_too_close = False
 
         if landmarks:
             with self._lock:
@@ -527,37 +649,6 @@ class BlinkCounterServer:
                 self._last_ear = ear
 
             is_too_close = distance is not None and distance < self.depth_threshold
-            self._draw_eye_landmarks(frame, landmarks, width, height, is_too_close=is_too_close)
-
-            cv2.putText(
-                frame,
-                f"EAR: {ear:.2f}",
-                (10, height - 38),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.52,
-                (80, 220, 255),
-                2,
-                cv2.LINE_AA,
-            )
-
-            # Distance display (red warning when < 0.4 meters)
-            if distance is not None:
-                dist_color = (60, 60, 255) if is_too_close else (100, 255, 160)
-                dist_label = f"Dist: {distance:.2f}m" + (" (TOO CLOSE)" if is_too_close else "")
-            else:
-                dist_color = (180, 180, 180)
-                dist_label = "Dist: --"
-
-            cv2.putText(
-                frame,
-                dist_label,
-                (10, height - 16),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.52,
-                dist_color,
-                2,
-                cv2.LINE_AA,
-            )
         else:
             with self._lock:
                 self._last_ear = None
@@ -577,6 +668,40 @@ class BlinkCounterServer:
                     if time_since_seen >= self.face_disappearance_timeout:
                         self._handle_face_disappeared()
 
+        return landmarks, ear, distance, is_too_close
+
+    def _annotate_frame(self, frame: np.ndarray, landmarks, ear, distance, is_too_close: bool) -> None:
+        height, width = frame.shape[:2]
+        if landmarks:
+            self._draw_eye_landmarks(frame, landmarks, width, height, is_too_close=is_too_close)
+            if ear is not None:
+                cv2.putText(
+                    frame,
+                    f"EAR: {ear:.2f}",
+                    (10, height - 38),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52,
+                    (80, 220, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+            if distance is not None:
+                dist_color = (60, 60, 255) if is_too_close else (100, 255, 160)
+                dist_label = f"Dist: {distance:.2f}m" + (" (TOO CLOSE)" if is_too_close else "")
+            else:
+                dist_color = (180, 180, 180)
+                dist_label = "Dist: --"
+            cv2.putText(
+                frame,
+                dist_label,
+                (10, height - 16),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                dist_color,
+                2,
+                cv2.LINE_AA,
+            )
+        else:
             cv2.putText(
                 frame,
                 "Face not detected",
@@ -587,9 +712,7 @@ class BlinkCounterServer:
                 2,
                 cv2.LINE_AA,
             )
-
         self._draw_counter_overlay(frame)
-        return frame
 
     # ------------------------------------------------------------------
     # Blink detection / drawing

@@ -33,7 +33,8 @@ class StreamServer:
         def enable_cors():
             bottle.response.headers['Access-Control-Allow-Origin'] = '*'
             bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-            bottle.response.headers['Access-Control-Allow-Headers'] = 'Origin, Accept, Content-Type, X-Requested-With'
+            bottle.response.headers['Access-Control-Allow-Headers'] = 'Origin, Accept, Content-Type, X-Requested-With, If-None-Match'
+            bottle.response.headers['Access-Control-Expose-Headers'] = 'ETag'
 
         @self.app.route('/video_feed')
         def video_feed():
@@ -50,13 +51,23 @@ class StreamServer:
         @self.app.route('/snapshot.jpg')
         @self.app.route('/frame')
         def snapshot():
-            jpeg = self.camera_service.get_jpeg()
+            seq, jpeg = self.camera_service.get_jpeg_with_seq()
+            etag = f'"{seq}"'
+            if seq >= 0 and bottle.request.get_header('If-None-Match') == etag:
+                return bottle.HTTPResponse(
+                    status=304,
+                    headers={
+                        'ETag': etag,
+                        'Cache-Control': 'no-cache, must-revalidate',
+                    }
+                )
             return bottle.HTTPResponse(
                 [jpeg],
                 headers={
                     'Content-Type': 'image/jpeg',
                     'Content-Length': str(len(jpeg)),
-                    'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
+                    'ETag': etag,
+                    'Cache-Control': 'no-cache, must-revalidate',
                     'Pragma': 'no-cache',
                     'Expires': '0'
                 }

@@ -9,6 +9,12 @@ import tempfile as _tempfile
 os.environ.setdefault("MPLCONFIGDIR", os.path.join(_tempfile.gettempdir(), "eyedoc_mpl"))
 del _tempfile
 
+# Avoid BLAS/OpenMP thread-pool spin on tiny landmark/math arrays
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 # Ensure backend directory is in sys.path
 backend_dir = os.path.dirname(os.path.abspath(__file__))
 if backend_dir not in sys.path:
@@ -251,6 +257,19 @@ def main():
     # --------------------------------------------------
     # Window and application lifecycle
     # --------------------------------------------------
+    def _notify_frontend_visibility(visible: bool):
+        camera_service.set_preview_active(visible)
+        w = window_state["window"]
+        if not w:
+            return
+        try:
+            js_flag = "true" if visible else "false"
+            w.evaluate_js(
+                f"window.__eyedocSetVisible && window.__eyedocSetVisible({js_flag});"
+            )
+        except Exception:
+            pass
+
     def on_toggle_tray():
         w = window_state["window"]
 
@@ -260,6 +279,7 @@ def main():
         if window_state["visible"]:
             w.hide()
             window_state["visible"] = False
+            _notify_frontend_visibility(False)
         else:
             # Reposition next to the system tray icon
             x, y = tray_manager.get_target_position(
@@ -280,6 +300,7 @@ def main():
                 pass
 
             window_state["visible"] = True
+            _notify_frontend_visibility(True)
 
     def on_hide_window():
         w = window_state["window"]
@@ -287,6 +308,7 @@ def main():
         if w:
             w.hide()
             window_state["visible"] = False
+            _notify_frontend_visibility(False)
 
     def on_quit_app():
         nonlocal is_quitting
@@ -346,6 +368,7 @@ def main():
         on_open_main_app=on_toggle_tray,
     )
     blink_server.set_blink_callback(minimal_overlay.on_blink)
+    blink_server.set_status_callback(minimal_overlay.on_status_change)
 
     tray_manager = SystemTrayManager(
         on_toggle=on_toggle_tray,
@@ -422,7 +445,8 @@ def main():
             y=initial_y,
             resizable=False,
             frameless=True,
-            transparent=True,
+            transparent=False,
+            background_color="#020617",
             on_top=True,
             shadow=True,
         )
