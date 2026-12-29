@@ -262,13 +262,20 @@ def main():
         w = window_state["window"]
         if not w:
             return
-        try:
-            js_flag = "true" if visible else "false"
-            w.evaluate_js(
-                f"window.__eyedocSetVisible && window.__eyedocSetVisible({js_flag});"
-            )
-        except Exception:
-            pass
+
+        # Run off the calling thread: on macOS, tray click / window close
+        # callbacks run on the AppKit main thread, where pywebview's
+        # evaluate_js deadlocks waiting on AppHelper.callAfter().
+        def _eval():
+            try:
+                current_flag = "true" if window_state["visible"] else "false"
+                w.evaluate_js(
+                    f"window.__eyedocSetVisible && window.__eyedocSetVisible({current_flag});"
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_eval, name="NotifyVisibility", daemon=True).start()
 
     def on_toggle_tray():
         w = window_state["window"]

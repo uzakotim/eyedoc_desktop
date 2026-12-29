@@ -179,7 +179,8 @@ class SystemTrayManager:
                 button = self.status_item.button()
                 if button and button.window():
                     frame = button.window().frame()
-                    self._button_rect = (frame.origin.x, frame.size.width)
+                    if frame.size.width > 0 and frame.origin.x > 0:
+                        self._button_rect = (frame.origin.x, frame.size.width)
         except Exception:
             pass
 
